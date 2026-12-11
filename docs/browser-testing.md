@@ -43,10 +43,25 @@ Common flags (see `npx @playwright/mcp@latest --help`):
 - `--headless` — run without a visible window.
 - `--viewport-size=1280,720` — fixed viewport.
 - `--allowed-origins` — restrict which origins the browser may request.
+- `--user-data-dir <path>` — persistent profile; logins survive between runs.
+- `--extension` — attach to your real Chrome/Edge via the Playwright Extension.
 
 To reuse your existing Chrome profile and logins, use the Chrome extension route instead:
-install the "Playwright MCP Bridge" Chrome extension and run the server with `--extension`.
-That connects to a browser you already control rather than launching a fresh one.
+install the "Playwright Extension" Chrome extension (from the Chrome Web Store, published
+by the Playwright team) and run the server with `--extension`. That connects to a browser
+you already control, with your real logins, rather than launching a fresh one. Add
+`--profile-dir-name "Profile 1"` to target a non-default Chrome profile.
+
+Alternative: a persistent dedicated profile with `--user-data-dir <path>`. Log in once
+inside that browser and the session persists across runs:
+
+```
+npx @playwright/mcp@latest --user-data-dir=~/.zagent-browser-profile
+```
+
+Do not point `--user-data-dir` at your real Chrome profile directory while Chrome is
+running: Chrome locks its profile and the connection will fail. The extension route is
+the safe way to use your actual logged-in browser.
 
 ## Security notes
 
