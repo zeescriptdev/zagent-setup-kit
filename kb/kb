@@ -1,0 +1,1094 @@
+#!/usr/bin/python3
+import argparse
+import contextlib
+import datetime
+import glob
+import hashlib
+import json
+import os
+import random
+import re
+import sqlite3
+import stat
+import sys
+import time
+
+KB_DIR = os.path.expanduser("~/.claude/kb")
+GLOBAL_PROJECT = "global"
+RRF_CONSTANT = 60
+CANDIDATE_POOL = 100
+SNIPPET_WIDTH = 220
+MAX_RESULTS = 50
+LOCK_BUDGET = 15.0
+INDEX_LOCK_BUDGET = 60.0
+SCHEMA_MARKER = "kb_schema"
+SQLITE_HEADER = b"SQLite format 3\x00"
+ALLOWED_DATABASE_SUFFIXES = (".sqlite", ".db")
+CORRUPTION_PHRASES = (
+    "file is not a database",
+    "disk image is malformed",
+    "database corruption",
+    "file is encrypted",
+    "malformed database schema",
+)
+
+DEFAULT_CONFIG = {
+    "roots": ["~/work", "~/Hobby"],
+    "extra_files": ["~/.claude/CLAUDE.md"],
+    "memory_glob": "~/.claude/projects/*/memory/*.md",
+    "extensions": [".md", ".mdx"],
+    "exclude_dirs": ["node_modules", ".git", ".worktrees", "dist", "build", ".next", ".angular", "vendor", "Pods", "venv", ".venv", "__pycache__", "coverage", "target", ".cache", "site-packages"],
+    "max_file_bytes": 2000000,
+    "chunk_chars": 1500,
+    "full_scan_hours": 24,
+    "scope_scan_minutes": 10,
+}
+LIST_KEYS = ("roots", "extra_files", "extensions", "exclude_dirs")
+NUMBER_KEYS = ("max_file_bytes", "chunk_chars", "full_scan_hours", "scope_scan_minutes")
+
+HEADING_PATTERN = re.compile(r"^(#{1,4})[ \t]+(.*?)[ \t]*$")
+FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+TERM_PATTERN = re.compile(r'"([^"]*)"|(\S+)')
+WORD_PATTERN = re.compile(r"[^\W_]+")
+
+SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, project TEXT, mtime REAL, size INTEGER, indexed_at REAL)",
+    "CREATE INDEX IF NOT EXISTS files_project ON files(project)",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(heading, body, path UNINDEXED, project UNINDEXED, start_line UNINDEXED, end_line UNINDEXED, hash UNINDEXED, tokenize='porter unicode61 remove_diacritics 2')",
+    "CREATE TABLE IF NOT EXISTS chunk_rows(path TEXT NOT NULL, rid INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS chunk_rows_path ON chunk_rows(path)",
+    "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)",
+)
+
+
+def warn(message):
+    sys.stderr.write("kb: %s\n" % " ".join(str(message).split()))
+
+
+def database_path():
+    return os.environ.get("KB_DB") or os.path.join(KB_DIR, "index.sqlite")
+
+
+def config_path():
+    return os.environ.get("KB_CONFIG") or os.path.join(KB_DIR, "config.json")
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def load_config():
+    path = config_path()
+    config = json.loads(json.dumps(DEFAULT_CONFIG))
+    raw = None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        warn("config missing at %s, using built-in defaults" % path)
+    except (OSError, ValueError):
+        warn("config unreadable or malformed at %s, using built-in defaults" % path)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            warn("config at %s is not an object, using built-in defaults" % path)
+        else:
+            for key in DEFAULT_CONFIG:
+                if key not in raw:
+                    continue
+                value = raw[key]
+                if key in LIST_KEYS:
+                    valid = isinstance(value, list) and all(isinstance(item, str) for item in value)
+                elif key in NUMBER_KEYS:
+                    valid = is_number(value)
+                else:
+                    valid = isinstance(value, str)
+                if valid:
+                    config[key] = value
+                else:
+                    warn("config key %s invalid in %s, default used" % (key, path))
+    config["roots"] = [os.path.abspath(os.path.expanduser(item)) for item in config["roots"]]
+    config["extra_files"] = [os.path.abspath(os.path.expanduser(item)) for item in config["extra_files"]]
+    config["memory_glob"] = os.path.expanduser(config["memory_glob"])
+    config["extensions"] = [item.lower() for item in config["extensions"]]
+    return config
+
+
+def normalize_newlines(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def find_headings(lines):
+    headings = []
+    fence_char = None
+    fence_length = 0
+    for index, line in enumerate(lines):
+        fence = FENCE_PATTERN.match(line)
+        if fence:
+            marker = fence.group(1)
+            if fence_char is None:
+                fence_char = marker[0]
+                fence_length = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_length and set(line.strip()) == {fence_char}:
+                fence_char = None
+            continue
+        if fence_char is not None:
+            continue
+        match = HEADING_PATTERN.match(line)
+        if not match:
+            continue
+        title = re.sub(r"[ \t]+#+$", "", match.group(2)).strip()
+        if title:
+            headings.append((index, len(match.group(1)), title))
+    return headings
+
+
+def split_range(lines, start, end, limit):
+    units = []
+    current = []
+    has_content = False
+    seen_blank = False
+    for index in range(start, end):
+        blank = lines[index].strip() == ""
+        if seen_blank and has_content and not blank:
+            units.append(current)
+            current = []
+            has_content = False
+            seen_blank = False
+        current.append(index)
+        if blank:
+            seen_blank = True
+        else:
+            has_content = True
+    if current:
+        units.append(current)
+
+    pieces = []
+    for unit in units:
+        size = sum(len(lines[i]) + 1 for i in unit)
+        if size <= limit:
+            pieces.append((unit, size))
+            continue
+        group = []
+        group_size = 0
+        for index in unit:
+            line_size = len(lines[index]) + 1
+            if group and group_size + line_size > limit:
+                pieces.append((group, group_size))
+                group = []
+                group_size = 0
+            group.append(index)
+            group_size += line_size
+        if group:
+            pieces.append((group, group_size))
+
+    ranges = []
+    batch = []
+    batch_size = 0
+    for indexes, size in pieces:
+        if batch and batch_size + size > limit:
+            ranges.append(batch)
+            batch = []
+            batch_size = 0
+        batch.extend(indexes)
+        batch_size += size
+    if batch:
+        ranges.append(batch)
+
+    trimmed = []
+    for indexes in ranges:
+        filled = [i for i in indexes if lines[i].strip() != ""]
+        if filled:
+            trimmed.append((filled[0], filled[-1]))
+    return trimmed
+
+
+def content_hash(body):
+    return hashlib.sha1(" ".join(body.split()).encode("utf-8")).hexdigest()
+
+
+def chunk_markdown(text, file_name, limit):
+    lines = normalize_newlines(text).split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    headings = find_headings(lines)
+    sections = []
+    first_heading = headings[0][0] if headings else len(lines)
+    if first_heading > 0:
+        sections.append((file_name, None, 0, first_heading))
+    stack = []
+    for position, (index, level, title) in enumerate(headings):
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        stack.append((level, title))
+        end = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
+        sections.append((" > ".join(item[1] for item in stack), index, index + 1, end))
+
+    chunks = []
+    for breadcrumb, heading_index, body_start, body_end in sections:
+        ranges = split_range(lines, body_start, body_end, limit)
+        for order, (first, last) in enumerate(ranges):
+            body = "\n".join(lines[first:last + 1])
+            start_line = heading_index + 1 if order == 0 and heading_index is not None else first + 1
+            chunks.append((start_line, last + 1, breadcrumb, body, content_hash(body)))
+    return chunks
+
+
+class Refusal(Exception):
+    pass
+
+
+def is_lock_error(error):
+    message = str(error).lower()
+    return isinstance(error, sqlite3.OperationalError) and ("locked" in message or "busy" in message)
+
+
+def is_corruption(error):
+    message = str(error).lower()
+    return isinstance(error, sqlite3.DatabaseError) and any(phrase in message for phrase in CORRUPTION_PHRASES)
+
+
+def validate_database_path():
+    path = database_path()
+    if os.path.isdir(path):
+        raise Refusal("refusing KB_DB %s: it is a directory, nothing was changed" % path)
+    if not path.lower().endswith(ALLOWED_DATABASE_SUFFIXES):
+        raise Refusal("refusing KB_DB %s: the name must end in .sqlite or .db, nothing was changed" % path)
+
+
+def remove_database_files():
+    validate_database_path()
+    base = database_path()
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.remove(base + suffix)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            warn("cannot delete %s" % (base + suffix))
+
+
+def pause(delay):
+    time.sleep(delay + random.random() * delay)
+    return min(delay * 2, 1.0)
+
+
+def retry_locked(action, budget):
+    deadline = time.time() + budget
+    delay = 0.05
+    while True:
+        try:
+            return action()
+        except sqlite3.OperationalError as error:
+            if not is_lock_error(error) or time.time() >= deadline:
+                raise
+            delay = pause(delay)
+
+
+def check_header(path):
+    try:
+        size = os.path.getsize(path)
+        if size == 0:
+            return
+        with open(path, "rb") as handle:
+            header = handle.read(len(SQLITE_HEADER))
+    except OSError:
+        return
+    if header != SQLITE_HEADER:
+        raise sqlite3.DatabaseError("file is not a database")
+
+
+def prepare_connection(connection, path):
+    connection.execute("PRAGMA busy_timeout=5000")
+    tables = set(row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+    marked = False
+    if "meta" in tables:
+        try:
+            marked = connection.execute("SELECT 1 FROM meta WHERE key=?", (SCHEMA_MARKER,)).fetchone() is not None
+        except sqlite3.OperationalError as error:
+            if is_lock_error(error):
+                raise
+    if tables and not marked and not ("files" in tables and "meta" in tables):
+        raise Refusal("refusing %s: it is a SQLite database that kb did not create, nothing was changed" % path)
+    try:
+        mode = connection.execute("PRAGMA journal_mode").fetchone()
+        if not mode or str(mode[0]).lower() != "wal":
+            connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        if not marked or not set(("files", "meta", "chunks", "chunk_rows")) <= tables:
+            with write_transaction(connection):
+                for statement in SCHEMA:
+                    connection.execute(statement)
+                connection.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?, '1')", (SCHEMA_MARKER,))
+    except sqlite3.OperationalError as error:
+        if is_lock_error(error):
+            raise
+        if is_corruption(error):
+            raise
+        warn("index %s is read-only or not writable (%s), using it as is" % (path, error))
+
+
+def open_connection(budget=LOCK_BUDGET):
+    validate_database_path()
+    path = database_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    check_header(path)
+    connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+    try:
+        retry_locked(lambda: prepare_connection(connection, path), budget)
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def with_database(action, budget=LOCK_BUDGET):
+    attempt = 0
+    while True:
+        connection = None
+        try:
+            connection = open_connection(budget)
+            return action(connection)
+        except sqlite3.DatabaseError as error:
+            if not is_corruption(error) or attempt >= 1:
+                raise
+            warn("database %s is corrupt (%s), deleted and rebuilding" % (database_path(), error))
+            attempt += 1
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except sqlite3.Error:
+                    pass
+        remove_database_files()
+
+
+@contextlib.contextmanager
+def write_transaction(connection):
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        try:
+            connection.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    else:
+        connection.execute("COMMIT")
+
+
+def locked_write(connection, budget, work):
+    def attempt():
+        with write_transaction(connection):
+            return work()
+
+    return retry_locked(attempt, budget)
+
+
+def get_meta(connection, key):
+    row = connection.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    if not row:
+        return None
+    try:
+        return float(row[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def set_meta(connection, key, value):
+    connection.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, str(value)))
+
+
+class Stats(object):
+    def __init__(self):
+        self.files = 0
+        self.chunks = 0
+        self.removed = 0
+        self.skipped_large = 0
+
+
+def read_text(path):
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError as error:
+        warn("unreadable file %s (%s), not indexed" % (path, error.strerror or type(error).__name__))
+        return None
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        warn("invalid utf-8 in %s, decoded with replacement characters" % path)
+        text = raw.decode("utf-8-sig", "replace")
+    return text.replace("\x00", "")
+
+
+def remove_file(connection, path):
+    rows = connection.execute("SELECT rid FROM chunk_rows WHERE path=?", (path,)).fetchall()
+    connection.executemany("DELETE FROM chunks WHERE rowid=?", rows)
+    connection.execute("DELETE FROM chunk_rows WHERE path=?", (path,))
+    connection.execute("DELETE FROM files WHERE path=?", (path,))
+
+
+def index_file(connection, config, path, project, file_stat, stats):
+    remove_file(connection, path)
+    text = read_text(path)
+    if text is None:
+        stats.removed += 1
+        return
+    chunks = chunk_markdown(text, os.path.basename(path), config["chunk_chars"])
+    for start_line, end_line, breadcrumb, body, digest in chunks:
+        cursor = connection.execute(
+            "INSERT INTO chunks(heading, body, path, project, start_line, end_line, hash) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (breadcrumb, body, path, project, start_line, end_line, digest),
+        )
+        connection.execute("INSERT INTO chunk_rows(path, rid) VALUES(?, ?)", (path, cursor.lastrowid))
+    connection.execute(
+        "INSERT OR REPLACE INTO files(path, project, mtime, size, indexed_at) VALUES(?, ?, ?, ?, ?)",
+        (path, project, file_stat.st_mtime, file_stat.st_size, time.time()),
+    )
+    stats.files += 1
+    stats.chunks += len(chunks)
+
+
+def stat_regular(path):
+    try:
+        file_stat = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(file_stat.st_mode):
+        return None
+    return file_stat
+
+
+def path_under(path, base):
+    return path.startswith(base + os.sep)
+
+
+def project_for_path(path, roots):
+    best = None
+    for root in roots:
+        if path_under(path, root) and (best is None or len(root) > len(best)):
+            best = root
+    if best is None:
+        return None
+    first = path[len(best) + 1:].split(os.sep)[0]
+    if os.sep not in path[len(best) + 1:]:
+        return best
+    return os.path.join(best, first)
+
+
+def encode_directory(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def list_project_dirs(roots):
+    projects = []
+    for root in roots:
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            projects.append(os.path.join(root, entry.name))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return projects
+
+
+def memory_project(path, encoded_projects):
+    encoded = os.path.basename(os.path.dirname(os.path.dirname(path)))
+    best = None
+    best_length = -1
+    for project, project_encoded in encoded_projects:
+        if encoded == project_encoded or encoded.startswith(project_encoded + "-"):
+            if len(project_encoded) > best_length:
+                best = project
+                best_length = len(project_encoded)
+    return best if best is not None else GLOBAL_PROJECT
+
+
+def walk_tree(top, config):
+    excluded = set(config["exclude_dirs"])
+    extensions = tuple(config["extensions"])
+
+    def on_error(error):
+        warn("cannot read directory %s (%s), skipped" % (error.filename, error.strerror))
+
+    for dirpath, dirnames, filenames in os.walk(top, onerror=on_error):
+        dirnames[:] = [
+            name for name in dirnames
+            if name not in excluded and not os.path.islink(os.path.join(dirpath, name))
+        ]
+        for name in filenames:
+            if os.path.splitext(name)[1].lower() in extensions:
+                yield os.path.join(dirpath, name)
+
+
+def discover(config, scope_project=None):
+    found = {}
+    roots = config["roots"]
+    if scope_project is None:
+        for root in roots:
+            if not os.path.isdir(root):
+                warn("root %s is not a directory, skipped" % root)
+                continue
+            for path in walk_tree(root, config):
+                found[path] = project_for_path(path, roots) or root
+    elif os.path.isdir(scope_project):
+        for path in walk_tree(scope_project, config):
+            found[path] = scope_project
+    encoded_projects = [(project, encode_directory(project)) for project in list_project_dirs(roots)]
+    for path in sorted(glob.glob(config["memory_glob"])):
+        found[os.path.abspath(path)] = memory_project(os.path.abspath(path), encoded_projects)
+    for path in config["extra_files"]:
+        if os.path.isfile(path):
+            found[path] = GLOBAL_PROJECT
+    return found
+
+
+def load_known(connection, projects=None):
+    if projects is None:
+        rows = connection.execute("SELECT path, mtime, size, project FROM files").fetchall()
+    else:
+        marks = ",".join("?" for _ in projects)
+        rows = connection.execute(
+            "SELECT path, mtime, size, project FROM files WHERE project IN (%s)" % marks, tuple(projects)
+        ).fetchall()
+    return {row[0]: (row[1], row[2], row[3]) for row in rows}
+
+
+def plan_known(known, config, stats):
+    to_index = []
+    to_remove = []
+    for path, (mtime, size, project) in known.items():
+        file_stat = stat_regular(path)
+        if file_stat is None:
+            to_remove.append(path)
+        elif file_stat.st_size > config["max_file_bytes"]:
+            warn("file %s now exceeds max_file_bytes, removed from index" % path)
+            stats.skipped_large += 1
+            to_remove.append(path)
+        elif file_stat.st_mtime != mtime or file_stat.st_size != size:
+            to_index.append((path, project, file_stat))
+    return to_index, to_remove
+
+
+def plan_discovered(found, known, config, stats):
+    to_index = []
+    for path, project in found.items():
+        file_stat = stat_regular(path)
+        if file_stat is None:
+            continue
+        if file_stat.st_size > config["max_file_bytes"]:
+            stats.skipped_large += 1
+            continue
+        previous = known.get(path)
+        if previous is None or previous[0] != file_stat.st_mtime or previous[1] != file_stat.st_size or previous[2] != project:
+            to_index.append((path, project, file_stat))
+    return to_index
+
+
+def apply_plan(connection, config, to_index, to_remove, meta_updates, budget):
+    if not (to_index or to_remove or meta_updates):
+        return Stats()
+
+    def work():
+        stats = Stats()
+        for path in to_remove:
+            remove_file(connection, path)
+            stats.removed += 1
+        for path, project, file_stat in to_index:
+            index_file(connection, config, path, project, file_stat, stats)
+        for key, value in meta_updates.items():
+            set_meta(connection, key, value)
+        return stats
+
+    return locked_write(connection, budget, work)
+
+
+def full_scan_is_due(config, last_full, force):
+    return force or last_full is None or time.time() - last_full > config["full_scan_hours"] * 3600
+
+
+def reset_tables(connection):
+    for table in ("chunks", "chunk_rows", "files"):
+        connection.execute("DROP TABLE IF EXISTS " + table)
+    connection.execute("DELETE FROM meta WHERE key != ?", (SCHEMA_MARKER,))
+    for statement in SCHEMA:
+        connection.execute(statement)
+
+
+def full_scan(connection, config, force, rebuild, budget):
+    def work():
+        stats = Stats()
+        current = get_meta(connection, "last_full_scan")
+        if not full_scan_is_due(config, current, force):
+            return stats
+        if current is None and not force:
+            warn("no index yet, running first full scan")
+        if rebuild:
+            reset_tables(connection)
+        found = discover(config)
+        known = load_known(connection)
+        to_index = plan_discovered(found, known, config, stats)
+        to_remove = [path for path in known if path not in found]
+        now = time.time()
+        set_meta(connection, "last_full_scan", now)
+        for project in set(found.values()):
+            set_meta(connection, "scope_scan:" + project, now)
+        for path in to_remove:
+            remove_file(connection, path)
+            stats.removed += 1
+        for path, project, file_stat in to_index:
+            index_file(connection, config, path, project, file_stat, stats)
+        return stats
+
+    return locked_write(connection, budget, work)
+
+
+def scope_scan(connection, config, scope_project, budget):
+    found = discover(config, scope_project)
+    known = load_known(connection)
+    scratch = Stats()
+    to_index = plan_discovered(found, known, config, scratch)
+    owned = (scope_project, GLOBAL_PROJECT)
+    to_remove = [path for path, row in known.items() if row[2] in owned and path not in found]
+    return apply_plan(
+        connection, config, to_index, to_remove, {"scope_scan:" + scope_project: time.time()}, budget
+    )
+
+
+def merge_stats(total, extra):
+    total.files += extra.files
+    total.chunks += extra.chunks
+    total.removed += extra.removed
+    total.skipped_large += extra.skipped_large
+
+
+def refresh(connection, config, scope_project, force_full=False, rebuild=False, budget=LOCK_BUDGET):
+    total = Stats()
+    last_full = get_meta(connection, "last_full_scan")
+    if full_scan_is_due(config, last_full, force_full):
+        merge_stats(total, full_scan(connection, config, force_full, rebuild, budget))
+        return total
+    projects = [scope_project, GLOBAL_PROJECT] if scope_project else None
+    scratch = Stats()
+    to_index, to_remove = plan_known(load_known(connection, projects), config, scratch)
+    merge_stats(total, apply_plan(connection, config, to_index, to_remove, {}, budget))
+    if scope_project:
+        last_scope = get_meta(connection, "scope_scan:" + scope_project)
+        if last_scope is None or time.time() - last_scope > config["scope_scan_minutes"] * 60:
+            merge_stats(total, scope_scan(connection, config, scope_project, budget))
+    return total
+
+
+def safe_refresh(connection, config, scope_project):
+    try:
+        refresh(connection, config, scope_project)
+    except sqlite3.Error as error:
+        if is_corruption(error):
+            raise
+        if is_lock_error(error):
+            warn("index busy after %d s, searching the existing snapshot without refresh" % LOCK_BUDGET)
+        else:
+            warn("index could not be updated (%s), searching it as is" % error)
+
+
+def derive_scope(config, scope_argument):
+    base = os.path.abspath(os.path.expanduser(scope_argument)) if scope_argument else os.getcwd()
+    if scope_argument and not os.path.exists(base):
+        return None
+    candidates = []
+    for item in (base, os.path.realpath(base)):
+        if item not in candidates:
+            candidates.append(item)
+    for root in sorted(config["roots"], key=len, reverse=True):
+        variants = []
+        for item in (root, os.path.realpath(root)):
+            if item not in variants:
+                variants.append(item)
+        for candidate in candidates:
+            for variant in variants:
+                if path_under(candidate, variant):
+                    first = candidate[len(variant) + 1:].split(os.sep)[0]
+                    return os.path.join(root, first)
+    return None
+
+
+def parse_terms(query):
+    terms = []
+    for match in TERM_PATTERN.finditer(query or ""):
+        term = match.group(1) if match.group(1) is not None else match.group(2)
+        term = term.strip()
+        if any(char.isalnum() for char in term):
+            terms.append(term)
+    return terms
+
+
+def quote_term(term):
+    return '"' + term.replace('"', '""') + '"'
+
+
+def build_match(terms, prefix):
+    if prefix:
+        chosen = [quote_term(term) + "*" for term in terms if len(term) >= 3]
+    else:
+        chosen = [quote_term(term) for term in terms]
+    return " OR ".join(chosen)
+
+
+def run_fts(connection, match, restriction, scope_project, pool):
+    if not match:
+        return []
+    sql = (
+        "SELECT rowid, path, project, start_line, end_line, hash, heading FROM chunks "
+        "WHERE chunks MATCH ?"
+    )
+    params = [match]
+    if restriction == "inside":
+        sql += " AND project IN (?, ?)"
+        params.extend([scope_project, GLOBAL_PROJECT])
+    elif restriction == "outside":
+        sql += " AND project NOT IN (?, ?)"
+        params.extend([scope_project, GLOBAL_PROJECT])
+    sql += " ORDER BY bm25(chunks, 4.0, 1.0) LIMIT ?"
+    params.append(pool)
+    try:
+        return connection.execute(sql, params).fetchall()
+    except sqlite3.OperationalError as error:
+        if "fts5" in str(error).lower() or "syntax" in str(error).lower():
+            warn("query rejected by fts5 (%s), no results for it" % error)
+            return []
+        raise
+
+
+def ranked_candidates(connection, queries, restriction, scope_project):
+    scores = {}
+    rows_by_id = {}
+    first_seen = {}
+    for query in queries:
+        terms = parse_terms(query)
+        if not terms:
+            continue
+        rows = run_fts(connection, build_match(terms, False), restriction, scope_project, CANDIDATE_POOL)
+        if not rows:
+            rows = run_fts(connection, build_match(terms, True), restriction, scope_project, CANDIDATE_POOL)
+        for rank, row in enumerate(rows, 1):
+            scores[row[0]] = scores.get(row[0], 0.0) + 1.0 / (RRF_CONSTANT + rank)
+            rows_by_id[row[0]] = row
+            first_seen.setdefault(row[0], len(first_seen))
+    order = sorted(scores, key=lambda rid: (-scores[rid], first_seen[rid]))
+    return [rows_by_id[rid] for rid in order]
+
+
+def keep_existing(rows, mtimes):
+    kept = []
+    for row in rows:
+        path = row[1]
+        if path not in mtimes:
+            file_stat = stat_regular(path)
+            if file_stat is None:
+                warn("file %s vanished since indexing, skipped" % path)
+                mtimes[path] = None
+            else:
+                mtimes[path] = file_stat.st_mtime
+        if mtimes[path] is not None:
+            kept.append(row)
+    return kept
+
+
+def collapse_duplicates(rows, scope_project, mtimes, limit):
+    groups = []
+    by_hash = {}
+    for row in rows:
+        group = by_hash.get(row[5])
+        if group is None:
+            group = []
+            by_hash[row[5]] = group
+            groups.append(group)
+        group.append(row)
+    results = []
+    for group in groups[:limit]:
+        def preference(row):
+            inside = scope_project is not None and row[2] in (scope_project, GLOBAL_PROJECT)
+            return (1 if inside else 0, mtimes.get(row[1]) or 0)
+        best = group[0]
+        for row in group[1:]:
+            if preference(row) > preference(best):
+                best = row
+        results.append((best, len(group) - 1))
+    return results, len(groups)
+
+
+def collect_results(connection, queries, scope_project, limit):
+    mtimes = {}
+    if scope_project is None:
+        rows = keep_existing(ranked_candidates(connection, queries, "all", None), mtimes)
+        results, _ = collapse_duplicates(rows, None, mtimes, limit)
+        return results, mtimes
+    inside = keep_existing(ranked_candidates(connection, queries, "inside", scope_project), mtimes)
+    _, inside_groups = collapse_duplicates(inside, scope_project, mtimes, limit)
+    rows = inside
+    if inside_groups < limit:
+        outside = keep_existing(ranked_candidates(connection, queries, "outside", scope_project), mtimes)
+        rows = inside + outside
+    results, _ = collapse_duplicates(rows, scope_project, mtimes, limit)
+    return results, mtimes
+
+
+def query_stems(queries):
+    stems = []
+    for query in queries:
+        for word in WORD_PATTERN.findall(query or ""):
+            stem = word[:max(3, len(word) - 2)] if len(word) > 4 else word
+            if stem.lower() not in [item.lower() for item in stems]:
+                stems.append(stem)
+    return stems
+
+
+def make_snippet(body, stems, width=SNIPPET_WIDTH):
+    text = " ".join(body.split())
+    if len(text) <= width:
+        return text
+    hits = []
+    for stem in stems:
+        for match in re.finditer(re.escape(stem), text, re.IGNORECASE):
+            hits.append((match.start(), stem.lower()))
+    start = 0
+    if hits:
+        best_score = -1
+        for position, _ in hits:
+            window_start = max(0, position - 40)
+            names = set(name for place, name in hits if window_start <= place < window_start + width)
+            if len(names) > best_score:
+                best_score = len(names)
+                start = window_start
+    if start > 0:
+        shift = text.find(" ", start)
+        if 0 <= shift - start <= 20 and text[start - 1] != " ":
+            start = shift + 1
+    end = min(len(text), start + width)
+    if end < len(text):
+        cut = text.rfind(" ", start, end)
+        if cut > end - 25:
+            end = cut
+    snippet = text[start:end].strip()
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(text):
+        snippet += "…"
+    return snippet
+
+
+def format_date(timestamp):
+    try:
+        return datetime.date.fromtimestamp(timestamp).isoformat()
+    except (OverflowError, OSError, ValueError, TypeError):
+        return "unknown"
+
+
+def command_search(args):
+    queries = [item for item in args.query]
+    if not queries:
+        sys.stderr.write("usage: kb search QUERY [QUERY ...] [-k N] [--all] [--scope PATH] [--full]\n")
+        return 2
+    config = load_config()
+    scope_project = None
+    if not args.all:
+        scope_project = derive_scope(config, args.scope)
+        if scope_project is None:
+            shown = os.path.abspath(os.path.expanduser(args.scope)) if args.scope else os.getcwd()
+            warn("scope %s does not resolve to a project under any root, searching all projects" % shown)
+    limit = min(MAX_RESULTS, max(1, args.k))
+
+    def action(connection):
+        safe_refresh(connection, config, scope_project)
+        results, mtimes = collect_results(connection, queries, scope_project, limit)
+        stems = query_stems(queries)
+        output = []
+        for position, (row, copies) in enumerate(results, 1):
+            line = "[%d] %s:%s-%s  %s  (%s)" % (
+                position, row[1], row[3], row[4], row[6], format_date(mtimes.get(row[1]))
+            )
+            if copies:
+                line += " (+%d %s)" % (copies, "copy" if copies == 1 else "copies")
+            if scope_project is not None and row[2] not in (scope_project, GLOBAL_PROJECT):
+                line += " [other: %s]" % row[2]
+            output.append(line)
+            body_row = connection.execute("SELECT body FROM chunks WHERE rowid=?", (row[0],)).fetchone()
+            body = body_row[0] if body_row and isinstance(body_row[0], str) else ""
+            if args.full:
+                output.extend("    " + part for part in body.split("\n"))
+            else:
+                output.append("    " + make_snippet(body, stems))
+        return output
+
+    output = with_database(action)
+    if not output:
+        sys.stdout.write("no results\n")
+    else:
+        sys.stdout.write("\n".join(output) + "\n")
+    return 0
+
+
+def command_outline(args):
+    if not args.file:
+        sys.stderr.write("usage: kb outline FILE [--depth N]\n")
+        return 2
+    depth = max(1, args.depth)
+    path = os.path.abspath(os.path.expanduser(args.file))
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError as error:
+        warn("cannot read %s (%s)" % (path, error.strerror or type(error).__name__))
+        return 1
+    if b"\x00" in raw:
+        warn("%s contains NUL bytes, not a text file" % path)
+        return 1
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        warn("invalid utf-8 in %s, decoded with replacement characters" % path)
+        text = raw.decode("utf-8-sig", "replace")
+    lines = normalize_newlines(text).split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    headings = find_headings(lines)
+    output = []
+    if not headings:
+        output.append("1-%d  %s  (%d)" % (max(1, len(lines)), os.path.basename(path), len("\n".join(lines))))
+    for position, (index, level, title) in enumerate(headings):
+        end = len(lines)
+        for later_index, later_level, _ in headings[position + 1:]:
+            if later_level <= level:
+                end = later_index
+                break
+        while end - 1 > index and lines[end - 1].strip() == "":
+            end -= 1
+        if level > depth:
+            continue
+        characters = len("\n".join(lines[index:end]))
+        output.append("%d-%d  %s%s  (%d)" % (index + 1, end, "  " * (level - 1), title, characters))
+    sys.stdout.write("\n".join(output) + "\n")
+    return 0
+
+
+def command_index(args):
+    config = load_config()
+    started = time.time()
+
+    def action(connection):
+        stats = refresh(connection, config, None, force_full=True, rebuild=args.rebuild, budget=INDEX_LOCK_BUDGET)
+        total = connection.execute("SELECT count(*) FROM files").fetchone()[0]
+        return stats, total
+
+    try:
+        stats, total = with_database(action, INDEX_LOCK_BUDGET)
+    except sqlite3.OperationalError as error:
+        if is_lock_error(error):
+            warn("could not get the index write lock within %d s (database is locked), try again later" % INDEX_LOCK_BUDGET)
+            return 1
+        raise
+    sys.stdout.write(
+        "files indexed: %d  chunks: %d  files removed: %d  files total: %d  skipped over size limit: %d  seconds: %.1f\n"
+        % (stats.files, stats.chunks, stats.removed, total, stats.skipped_large, time.time() - started)
+    )
+    return 0
+
+
+def command_status(args):
+    path = database_path()
+    if not os.path.exists(path):
+        sys.stdout.write("database: %s (not built yet, run: kb index)\n" % path)
+        return 0
+
+    def action(connection):
+        files = connection.execute("SELECT count(*) FROM files").fetchone()[0]
+        chunks = connection.execute("SELECT count(*) FROM chunk_rows").fetchone()[0]
+        projects = connection.execute(
+            "SELECT project, count(*) AS n FROM files GROUP BY project ORDER BY n DESC, project LIMIT 15"
+        ).fetchall()
+        return files, chunks, projects, get_meta(connection, "last_full_scan")
+
+    files, chunks, projects, last_full = with_database(action)
+    size = 0
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            size += os.path.getsize(database_path() + suffix)
+        except OSError:
+            pass
+    lines = [
+        "database: %s (%.1f MB)" % (database_path(), size / 1048576.0),
+        "files: %d  chunks: %d" % (files, chunks),
+        "last full scan: %s" % (
+            datetime.datetime.fromtimestamp(last_full).strftime("%Y-%m-%d %H:%M:%S") if last_full else "never"
+        ),
+        "projects (top 15):",
+    ]
+    lines.extend("  %6d  %s" % (count, project) for project, count in projects)
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
+def build_parsers():
+    search = argparse.ArgumentParser(prog="kb search")
+    search.add_argument("query", nargs="*")
+    search.add_argument("-k", type=int, default=6)
+    search.add_argument("--all", action="store_true")
+    search.add_argument("--scope")
+    search.add_argument("--full", action="store_true")
+    outline = argparse.ArgumentParser(prog="kb outline")
+    outline.add_argument("file", nargs="?")
+    outline.add_argument("--depth", type=int, default=2)
+    index = argparse.ArgumentParser(prog="kb index")
+    index.add_argument("--rebuild", action="store_true")
+    status = argparse.ArgumentParser(prog="kb status")
+    return {
+        "search": (search, command_search),
+        "outline": (outline, command_outline),
+        "index": (index, command_index),
+        "status": (status, command_status),
+    }
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parsers = build_parsers()
+    if not argv or argv[0] not in parsers:
+        sys.stderr.write("usage: kb {search,outline,index,status} ...\n")
+        return 2
+    parser, handler = parsers[argv[0]]
+    rest = argv[1:]
+    tail = []
+    if "--" in rest:
+        split = rest.index("--")
+        tail = rest[split + 1:]
+        rest = rest[:split]
+    args = parser.parse_intermixed_args(rest)
+    if tail:
+        if argv[0] == "search":
+            args.query = list(args.query) + tail
+        elif argv[0] == "outline" and not args.file:
+            args.file = tail[0]
+    try:
+        if argv[0] != "outline":
+            validate_database_path()
+        return handler(args)
+    except BrokenPipeError:
+        return 0
+    except Refusal as error:
+        warn(error)
+        return 1
+    except sqlite3.DatabaseError as error:
+        warn("database error, giving up (%s)" % error)
+        return 1
+    except OSError as error:
+        warn("os error, giving up (%s)" % (error.strerror or type(error).__name__))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
