@@ -2,8 +2,8 @@
 
 ## Current state
 
-- Repo is pre-first-commit: everything is staged-ready, nothing committed or pushed.
-- GitHub owner and npm package name are fixed by the project spec (see package.json).
+- v0.1.0 committed and pushed to the public repo https://github.com/zeescriptdev/claude-config-kit
+  (branch `main`). npm publish has NOT been done.
 
 ## What works
 
@@ -18,11 +18,11 @@
 
 - Replace `<your-name>` in LICENSE and `<your-git-identity>` / `<workspace>` placeholders where
   a real value is wanted before publishing.
-- First commit, `gh repo create`, and `npm publish` are deliberately NOT done yet.
+- `npm publish` (package `zagent-setup-kit`) is deliberately NOT done yet; needs explicit OK.
 - `npm pack` dry run not checked.
 
 ## How to resume
 
-1. `git status` — everything should be untracked/staged, no commits.
+1. `git status` — should be clean on `main`, tracking `origin/main`.
 2. Run the checks in `docs/README.md` (kb tests, `node --check bin/cli.js`, PII scan).
-3. Commit, create the repo, publish — each only with explicit per-action permission.
+3. Publish to npm — only with explicit per-action permission.
