@@ -1,6 +1,6 @@
 # Browser testing with Playwright MCP
 
-This kit ships an optional MCP server config that lets Claude Code (and other MCP clients)
+This kit ships an optional MCP server config that lets MCP clients such as Claude Code, VS Code Copilot and Cursor
 drive a real browser: navigate pages, click, fill forms, take screenshots, and read page
 snapshots. It uses [Playwright MCP](https://github.com/microsoft/playwright-mcp)
 (Apache-2.0, Microsoft), which runs a local Chromium via Playwright. No Chrome extension
@@ -15,7 +15,7 @@ is required.
 
 ## Install
 
-Add the server to your Claude Code user config:
+Add the server to your MCP client (e.g. Claude Code):
 
 ```
 claude mcp add --scope user playwright -- npx @playwright/mcp@latest
@@ -31,7 +31,7 @@ npx playwright install chromium
 
 ## Verify
 
-Start Claude Code and ask it to navigate to a page and take a snapshot. Or test the server
+Start your agent and ask it to navigate to a page and take a snapshot. Or test the server
 directly over stdio (JSON-RPC): send `initialize`, then a `tools/call` to
 `browser_navigate`, then `browser_snapshot`.
 

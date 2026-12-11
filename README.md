@@ -1,6 +1,7 @@
-# claude-config-kit
+# zagent-setup-kit
 
-A generic, public Claude Code setup kit: a global rules template, a set of workflow rules,
+A generic, public agent setup kit for Claude Code, VS Code Copilot and other MCP-capable
+agents: a global rules template, a set of workflow rules,
 ECC-derived skills, two open-source hygiene agents, a full-text Markdown search tool (`kb`),
 and an installer CLI. Zero runtime dependencies; Node >= 18 and Python 3 (for `kb` only).
 

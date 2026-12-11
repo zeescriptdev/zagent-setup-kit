@@ -17,5 +17,5 @@
     "node": ">=18"
   },
   "license": "MIT",
-  "repository": "github:zeescriptdev/claude-config-kit"
+  "repository": "github:zeescriptdev/zagent-setup-kit"
 }

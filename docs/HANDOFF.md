@@ -2,7 +2,7 @@
 
 ## Current state
 
-- v0.1.0 committed and pushed to the public repo https://github.com/zeescriptdev/claude-config-kit
+- v0.1.0 committed and pushed to the public repo https://github.com/zeescriptdev/zagent-setup-kit
   (branch `main`). npm publish has NOT been done.
 
 ## What works
