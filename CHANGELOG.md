@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Optional browser-testing MCP config (`templates/mcp/browser-testing.json`) using
+  Playwright MCP, plus `docs/browser-testing.md` with install, customisation and security notes.
+
 ## 0.1.0
 
 - Initial release.

@@ -1,0 +1,56 @@
+# Browser testing with Playwright MCP
+
+This kit ships an optional MCP server config that lets Claude Code (and other MCP clients)
+drive a real browser: navigate pages, click, fill forms, take screenshots, and read page
+snapshots. It uses [Playwright MCP](https://github.com/microsoft/playwright-mcp)
+(Apache-2.0, Microsoft), which runs a local Chromium via Playwright. No Chrome extension
+is required.
+
+## What it gives the agent
+
+- `browser_navigate`, `browser_click`, `browser_type`, `browser_fill_form`, `browser_press_key`
+- `browser_snapshot` (accessibility tree with element refs), `browser_take_screenshot`
+- `browser_console_messages`, `browser_network_requests`, `browser_evaluate`
+- Tab management, file upload, dialogs, drag and drop
+
+## Install
+
+Add the server to your Claude Code user config:
+
+```
+claude mcp add --scope user playwright -- npx @playwright/mcp@latest
+```
+
+Or merge `templates/mcp/browser-testing.json` into your MCP client config manually.
+
+First run downloads the package via `npx`. If Chromium is missing, install it once:
+
+```
+npx playwright install chromium
+```
+
+## Verify
+
+Start Claude Code and ask it to navigate to a page and take a snapshot. Or test the server
+directly over stdio (JSON-RPC): send `initialize`, then a `tools/call` to
+`browser_navigate`, then `browser_snapshot`.
+
+## Customise
+
+Common flags (see `npx @playwright/mcp@latest --help`):
+
+- `--browser=chromium|firefox|webkit` — pick the engine.
+- `--headless` — run without a visible window.
+- `--viewport-size=1280,720` — fixed viewport.
+- `--allowed-origins` — restrict which origins the browser may request.
+
+To reuse your existing Chrome profile and logins, use the Chrome extension route instead:
+install the "Playwright MCP Bridge" Chrome extension and run the server with `--extension`.
+That connects to a browser you already control rather than launching a fresh one.
+
+## Security notes
+
+- The browser runs with your user permissions and can reach any site.
+- Do not point it at authenticated sessions you do not intend to automate.
+- `browser_evaluate` and `browser_run_code_unsafe` execute arbitrary code in the page;
+  keep them out of unattended workflows.

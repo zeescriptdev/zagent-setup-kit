@@ -46,6 +46,9 @@ npx zagent-setup-kit status      # shows the install record and drift
   forking private repos into open-source ones.
 - **kb/** — `kb` indexes Markdown docs into SQLite FTS5 and returns only matching sections
   with file path and line range. See `kb/README.md`.
+- **templates/mcp/browser-testing.json** — optional MCP config that lets the agent drive a
+  real browser (navigate, click, fill forms, screenshot) via Playwright MCP. See
+  `docs/browser-testing.md`.
 
 ## Attribution
 

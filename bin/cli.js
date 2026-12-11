@@ -67,6 +67,7 @@ function plan(target) {
     { name: 'rules', src: path.join(PKG_ROOT, 'templates', 'rules'), dest: path.join(target, 'rules') },
     { name: 'skills', src: path.join(PKG_ROOT, 'templates', 'skills'), dest: path.join(target, 'skills') },
     { name: 'agents', src: path.join(PKG_ROOT, 'templates', 'agents'), dest: path.join(target, 'agents') },
+    { name: 'mcp', src: path.join(PKG_ROOT, 'templates', 'mcp'), dest: path.join(target, 'mcp') },
     { name: 'kb', src: path.join(PKG_ROOT, 'kb'), dest: path.join(target, 'kb') }
   ];
   const files = [];
