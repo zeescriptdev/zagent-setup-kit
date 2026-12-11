@@ -7,6 +7,8 @@
   Playwright MCP, plus `docs/browser-testing.md` with install, customisation and security notes.
 - Documented logged-in-profile options: `--user-data-dir` persistent profile and the
   Playwright Extension route (`--extension`, `--profile-dir-name`).
+- Workspace-level `.vscode/mcp.json` so VS Code Copilot picks up the playwright server
+  automatically when the repo folder is open.
 
 ## 0.1.0
 

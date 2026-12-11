@@ -23,6 +23,9 @@ claude mcp add --scope user playwright -- npx @playwright/mcp@latest
 
 Or merge `templates/mcp/browser-testing.json` into your MCP client config manually.
 
+For VS Code Copilot, the repo ships `.vscode/mcp.json` — open this repo's folder in VS Code
+and the playwright server is offered automatically (approve the prompt once).
+
 First run downloads the package via `npx`. If Chromium is missing, install it once:
 
 ```
