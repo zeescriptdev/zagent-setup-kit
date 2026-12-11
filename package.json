@@ -1,7 +1,7 @@
 {
   "name": "zagent-setup-kit",
   "version": "0.1.0",
-  "description": "Generic Claude Code setup kit: global rules template, rules, ECC-derived skills, agents, a full-text Markdown search tool (kb), and an installer CLI.",
+  "description": "Agent setup kit for Claude Code, VS Code Copilot, Cursor and any MCP client: rules, skills, agents, kb search, browser testing, and a safe installer CLI.",
   "bin": {
     "zagent-setup-kit": "./bin/cli.js"
   },
@@ -17,5 +17,16 @@
     "node": ">=18"
   },
   "license": "MIT",
-  "repository": "github:zeescriptdev/zagent-setup-kit"
+  "repository": "github:zeescriptdev/zagent-setup-kit",
+  "keywords": [
+    "claude-code",
+    "copilot",
+    "cursor",
+    "mcp",
+    "ai-agents",
+    "agent-setup",
+    "prompt-engineering",
+    "playwright",
+    "developer-tools"
+  ]
 }
